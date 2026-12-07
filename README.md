@@ -13,3 +13,5 @@ Vote on a PR with:
 - Bot keeps one summary comment updated.
 
 Install: copy `.github/workflows/tribunal.yml` into your repo.
+
+License: 0BSD
