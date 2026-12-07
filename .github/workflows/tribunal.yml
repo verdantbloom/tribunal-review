@@ -1,0 +1,103 @@
+name: tribunal
+# 3-person certified review: each reviewer declares (a) whether the change is AI-generated
+# and (b) that they personally read it. Comment on the PR:
+#   /tribunal ai=yes read=yes      (or ai=no / ai=partial, read=yes / read=no)
+# Latest vote per person counts. PR author and bots can't vote.
+# Passes when 3 distinct eligible reviewers vote read=yes. Sets status "tribunal/certified"
+# on the head commit (make it a required check in branch protection) and labels the PR.
+
+on:
+  issue_comment:
+    types: [created, edited, deleted]
+  pull_request_target:
+    types: [opened, synchronize, reopened]
+
+permissions:
+  pull-requests: write
+  issues: write
+  statuses: write
+
+concurrency:
+  group: tribunal-${{ github.event.issue.number || github.event.pull_request.number }}
+
+jobs:
+  tally:
+    if: github.event.pull_request || github.event.issue.pull_request
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/github-script@v7
+        env:
+          REQUIRED: "3"
+          # Optional: comma-separated logins allowed to sit on the tribunal. Empty = anyone with write access.
+          TRIBUNAL: ""
+        with:
+          script: |
+            const required = parseInt(process.env.REQUIRED, 10);
+            const panel = process.env.TRIBUNAL.split(',').map(s => s.trim().toLowerCase()).filter(Boolean);
+            const { owner, repo } = context.repo;
+            const number = context.payload.issue?.number ?? context.payload.pull_request.number;
+            const { data: pr } = await github.rest.pulls.get({ owner, repo, pull_number: number });
+            const author = pr.user.login.toLowerCase();
+
+            const comments = await github.paginate(github.rest.issues.listComments,
+              { owner, repo, issue_number: number, per_page: 100 });
+
+            // Votes only count if made after the latest push (re-read required on new commits).
+            const { data: commit } = await github.rest.repos.getCommit({ owner, repo, ref: pr.head.sha });
+            const pushedAt = new Date(commit.commit.committer.date);
+
+            const re = /^\/tribunal\s+ai=(yes|no|partial)\s+read=(yes|no)\b/im;
+            const votes = new Map();
+            const permCache = new Map();
+            for (const c of comments) {
+              const m = c.body.match(re);
+              if (!m) continue;
+              const who = c.user.login.toLowerCase();
+              if (c.user.type === 'Bot' || who === author) continue;
+              if (new Date(c.updated_at) < pushedAt) continue;
+              if (panel.length && !panel.includes(who)) continue;
+              if (!panel.length) {
+                if (!permCache.has(who)) {
+                  const { data } = await github.rest.repos.getCollaboratorPermissionLevel({ owner, repo, username: c.user.login });
+                  permCache.set(who, ['admin', 'maintain', 'write'].includes(data.permission));
+                }
+                if (!permCache.get(who)) continue;
+              }
+              votes.set(who, { ai: m[1].toLowerCase(), read: m[2].toLowerCase() === 'yes', url: c.html_url });
+            }
+
+            const readers = [...votes].filter(([, v]) => v.read);
+            const tally = { yes: 0, no: 0, partial: 0 };
+            for (const [, v] of votes) tally[v.ai]++;
+            const verdict = votes.size === 0 ? 'undetermined'
+              : Object.entries(tally).sort((a, b) => b[1] - a[1])[0][0];
+            const certified = readers.length >= required;
+
+            await github.rest.repos.createCommitStatus({
+              owner, repo, sha: pr.head.sha, context: 'tribunal/certified',
+              state: certified ? 'success' : 'pending',
+              description: `${readers.length}/${required} human-read; AI verdict: ${verdict}`.slice(0, 140),
+            });
+
+            const want = {
+              'tribunal:human-read': certified,
+              'tribunal:ai-generated': verdict === 'yes',
+              'tribunal:ai-assisted': verdict === 'partial',
+              'tribunal:human-authored': verdict === 'no',
+            };
+            const have = new Set(pr.labels.map(l => l.name));
+            for (const [name, on] of Object.entries(want)) {
+              if (on && !have.has(name)) await github.rest.issues.addLabels({ owner, repo, issue_number: number, labels: [name] });
+              if (!on && have.has(name)) await github.rest.issues.removeLabel({ owner, repo, issue_number: number, name }).catch(() => {});
+            }
+
+            const rows = [...votes].map(([who, v]) =>
+              `| @${who} | ${v.ai} | ${v.read ? '✅' : '❌'} | [vote](${v.url}) |`).join('\n') || '| – | – | – | – |';
+            const body = `<!-- tribunal-report -->\n### Tribunal review: ${certified ? '✅ CERTIFIED' : '⏳ pending'}\n` +
+              `Human-read: **${readers.length}/${required}** · AI verdict (majority): **${verdict}** ` +
+              `(yes ${tally.yes} / partial ${tally.partial} / no ${tally.no})\n\n` +
+              `| Reviewer | AI? | Read it | |\n|---|---|---|---|\n${rows}\n\n` +
+              `Vote with \`/tribunal ai=yes|no|partial read=yes|no\`. Votes reset on new commits; author can't vote.`;
+            const mine = comments.find(c => c.body.startsWith('<!-- tribunal-report -->'));
+            if (mine) await github.rest.issues.updateComment({ owner, repo, comment_id: mine.id, body });
+            else await github.rest.issues.createComment({ owner, repo, issue_number: number, body });
